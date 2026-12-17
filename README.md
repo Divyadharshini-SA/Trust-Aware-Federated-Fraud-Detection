@@ -56,7 +56,7 @@ Dashboard available at: **http://localhost:5173**
 | Field | Value |
 |:---|:---|
 | Username | `admin` |
-| Password | `admin123` |
+| Password | `trustfl2024` |
 
 ---
 
