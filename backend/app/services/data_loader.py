@@ -13,6 +13,50 @@ class DataLoaderService:
         self.scaler = StandardScaler()
         self.label_encoders = {}
 
+    def load_real_kaggle_dataset(self, transaction_path: str, identity_path: str = None) -> pd.DataFrame:
+        """
+        Loads the real Kaggle IEEE-CIS Fraud Detection dataset.
+        Merges train_transaction.csv with optional train_identity.csv on TransactionID.
+        Selects the columns that match the model's expected schema.
+        Saves the processed CSV to the standard raw data location.
+        """
+        print(f"Loading Kaggle IEEE-CIS dataset from: {transaction_path}")
+        
+        df = pd.read_csv(transaction_path)
+        
+        # Merge with identity if provided
+        if identity_path and os.path.exists(identity_path):
+            id_df = pd.read_csv(identity_path)
+            df = df.merge(id_df, on='TransactionID', how='left')
+            print(f"Merged identity file. Dataset shape: {df.shape}")
+        
+        # Select only columns that match the synthetic schema schema
+        # The real dataset has these exact columns available
+        keep_cols = ['TransactionID', 'TransactionDT', 'TransactionAmt',
+                     'ProductCD', 'card1', 'card4', 'card6',
+                     'P_emaildomain', 'C1', 'C2', 'C13', 'D1', 'D2',
+                     'isFraud']
+        # Add V columns up to V30 if they exist
+        v_cols = [f'V{i}' for i in range(1, 31)]
+        available = df.columns.tolist()
+        selected = [c for c in keep_cols + v_cols if c in available]
+        df = df[selected].copy()
+        
+        # For any V columns that don't exist in real dataset, fill with 0
+        for vc in v_cols:
+            if vc not in df.columns:
+                df[vc] = 0.0
+        
+        # Ensure isFraud exists
+        if 'isFraud' not in df.columns:
+            raise ValueError("'isFraud' column is missing from the Kaggle dataset.")
+        
+        # Save to standard raw path so the rest of the pipeline stays unchanged
+        df.to_csv(self.raw_data_path, index=False)
+        fraud_rate = df['isFraud'].mean() * 100
+        print(f"Kaggle dataset loaded: {len(df)} rows, {fraud_rate:.2f}% fraud rate. Saved to {self.raw_data_path}")
+        return df
+
     def generate_synthetic_data(self, n_samples=10000) -> pd.DataFrame:
         """
         Generates a synthetic dataset resembling the IEEE-CIS Fraud Detection dataset.
@@ -187,7 +231,11 @@ class DataLoaderService:
         # Let's scale card1 now so it's a normalized feature for training
         # We store the original values in a temporary column if needed, or we just split first, then scale card1
         card1_raw = df_sorted['card1'].values
-        df_sorted['card1'] = (df_sorted['card1'] - df_sorted['card1'].mean()) / df_sorted['card1'].std()
+        card1_mean = float(card1_raw.mean())
+        card1_std = float(card1_raw.std()) if len(card1_raw) > 1 else 1.0
+        import joblib
+        joblib.dump({"mean": card1_mean, "std": card1_std}, DATA_DIR / "card1_meta.joblib")
+        df_sorted['card1'] = (df_sorted['card1'] - card1_mean) / card1_std
         
         # Split sorted dataset into equal chunks (or slightly unequal to represent real banks)
         # Bank sizes could be slightly different

@@ -11,3 +11,6 @@ class Bank(Base):
     fraud_count = Column(Integer, default=0)
     local_accuracy = Column(Float, default=0.0)
     current_trust_score = Column(Float, default=1.0)
+    behavior_profile = Column(String, default="honest")
+    dp_enabled = Column(Boolean, default=False)
+    dp_epsilon = Column(Float, default=1.0)

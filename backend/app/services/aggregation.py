@@ -123,47 +123,74 @@ class TrustWeightedFedAvg(fl.server.strategy.FedAvg):
 
             db.commit()
 
-            # 2. Aggregate parameters
+            # 2. Aggregate parameters — cast everything to float32 first
+            # (some layers such as embedding/bias are int64 in numpy;
+            #  multiplying by a float weight crashes NumPy without the cast)
             if not weights_list:
                 return None, {}
 
             if self.use_trust_weighting:
-                # Trust-Weighted Aggregation:
-                # W_global = Sum(Trust_i * W_i) / Sum(Trust_i)
-                sum_trust = sum(trust_scores)
-                if sum_trust == 0:
-                    # Fallback to simple average if all trust scores are 0
-                    sum_trust = len(trust_scores)
-                    trust_weights = [1.0 / sum_trust] * len(trust_scores)
-                else:
-                    trust_weights = [t / sum_trust for t in trust_scores]
+                # Trust-Weighted Aggregation & Quarantine Mechanism
+                # Quarantine rule: Trust < 0.3 -> weight = 0.0
+                effective_trust = [t if t >= 0.3 else 0.0 for t in trust_scores]
+                
+                # Log quarantine events and update bank status
+                for trust, eff_trust, metric in zip(trust_scores, effective_trust, client_metrics):
+                    if trust < 0.3:
+                        bank_id = metric["bank_id"]
+                        log = TrainingLog(
+                            level="WARNING",
+                            message=f"Round {server_round} - Bank {bank_id} QUARANTINED (Trust {trust:.4f} < 0.3). Aggregation weight set to 0.0."
+                        )
+                        db.add(log)
+                        
+                        from backend.app.models.bank import Bank
+                        bank = db.query(Bank).filter(Bank.id == bank_id).first()
+                        if bank:
+                            bank.status = "quarantined"
+                
+                db.commit()
 
-                # Initialize aggregated weights container
-                aggregated_weights = [np.zeros_like(w) for w in weights_list[0]]
+                # W_global = Sum(Effective_Trust_i * W_i) / Sum(Effective_Trust_i)
+                sum_trust = sum(effective_trust)
+                if sum_trust == 0:
+                    # If all active clients are quarantined, don't change global weights
+                    trust_weights = [0.0 for _ in effective_trust]
+                else:
+                    trust_weights = [t / sum_trust for t in effective_trust]
+
+                # Cast first client's weights to float32 for the accumulator
+                aggregated_weights = [
+                    np.zeros_like(w, dtype=np.float32) for w in weights_list[0]
+                ]
                 for client_w, weight in zip(weights_list, trust_weights):
                     for idx, layer in enumerate(client_w):
-                        aggregated_weights[idx] += layer * weight
+                        aggregated_weights[idx] += layer.astype(np.float32) * weight
             else:
                 # Standard FedAvg (weighted by sample sizes)
                 total_samples = sum(sample_sizes)
                 sample_weights = [n / total_samples for n in sample_sizes]
 
-                aggregated_weights = [np.zeros_like(w) for w in weights_list[0]]
+                aggregated_weights = [
+                    np.zeros_like(w, dtype=np.float32) for w in weights_list[0]
+                ]
                 for client_w, weight in zip(weights_list, sample_weights):
                     for idx, layer in enumerate(client_w):
-                        aggregated_weights[idx] += layer * weight
+                        aggregated_weights[idx] += layer.astype(np.float32) * weight
 
             parameters_aggregated = ndarrays_to_parameters(aggregated_weights)
-            
-            # Call superclass aggregate_fit metrics hook (we will handle the main reporting ourselves)
-            _, metrics_aggregated = super().aggregate_fit(server_round, results, failures)
-            
-            return parameters_aggregated, metrics_aggregated
+
+            # Do NOT call super().aggregate_fit() — it re-runs FedAvg's own
+            # aggregation on the raw (possibly int-typed) arrays and crashes.
+            return parameters_aggregated, {}
 
         except Exception as e:
             db.rollback()
             print(f"Error in aggregate_fit: {e}")
-            # Fallback to standard aggregation if anything fails
+            import traceback
+            traceback.print_exc()
+            # Fallback to standard FedAvg aggregation on failure
             return super().aggregate_fit(server_round, results, failures)
         finally:
             db.close()
+

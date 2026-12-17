@@ -1,4 +1,5 @@
 import os
+
 import threading
 import time
 import torch
@@ -101,6 +102,10 @@ class FederatedLearnerService:
 
     @classmethod
     def _execute_simulation(cls, rounds: int, method: str):
+        # Allow the FastAPI HTTP response to finish and close the socket
+        # before Ray spawns child processes (which could inherit the socket on Windows).
+        time.sleep(2.0)
+        
         db = SessionLocal()
         try:
             log = TrainingLog(level="INFO", message=f"Starting Federated Learning simulation ({method}) for {rounds} rounds.")
@@ -237,12 +242,34 @@ class FederatedLearnerService:
                     return loss, {"accuracy": acc, "f1": f1}
                 return evaluate
 
-            # Client generator function
+            # ── Pre-fetch bank configs BEFORE defining client_fn ──────────────
+            # Ray/cloudpickle cannot serialize SQLAlchemy sessionmakers
+            # (they hold weakrefs to the engine). Reading settings into a
+            # plain dict here avoids the "cannot pickle weakref" crash.
+            _bank_configs: dict = {}
+            _db_pre = SessionLocal()
+            try:
+                for _b in _db_pre.query(Bank).all():
+                    _bank_configs[_b.id] = {
+                        "behavior_profile": _b.behavior_profile or "honest",
+                        "dp_enabled":       bool(_b.dp_enabled),
+                        "dp_epsilon":       float(_b.dp_epsilon) if _b.dp_epsilon else 1.0,
+                    }
+            finally:
+                _db_pre.close()
+
+            # Client generator function — only captures plain serializable dict
             def client_fn(cid: str) -> fl.client.Client:
-                bank_id = int(cid) + 1  # cids are "0", "1", "2", etc.
-                # Create and return numpy client wrapper
-                # We train 1 epoch locally per round to make training realistic and fast
-                return FlowerBankClient(bank_id=bank_id, epochs=1, batch_size=32).to_client()
+                bank_id = int(cid) + 1  # cids are "0", "1", "2", …
+                cfg = _bank_configs.get(bank_id, {})
+                return FlowerBankClient(
+                    bank_id=bank_id,
+                    epochs=1,
+                    batch_size=32,
+                    behavior_profile=cfg.get("behavior_profile", "honest"),
+                    dp_enabled=cfg.get("dp_enabled", False),
+                    dp_epsilon=cfg.get("dp_epsilon", 1.0),
+                ).to_client()
 
             # Set up aggregation strategy
             strategy = TrustWeightedFedAvg(
@@ -255,13 +282,95 @@ class FederatedLearnerService:
                 evaluate_fn=get_eval_fn()
             )
 
-            # Start Flower simulation
-            fl.simulation.start_simulation(
-                client_fn=client_fn,
-                num_clients=DEFAULT_NUM_BANKS,
-                config=fl.server.ServerConfig(num_rounds=rounds),
-                strategy=strategy
-            )
+            # Start Flower simulation or server depending on mode
+            if os.environ.get("FL_NETWORK_MODE") == "1":
+                print("Starting Flower server in standalone network mode on port 8080...")
+                fl.server.start_server(
+                    server_address="0.0.0.0:8080",
+                    config=fl.server.ServerConfig(num_rounds=rounds),
+                    strategy=strategy
+                )
+            else:
+                # ── Manual in-process simulation (no Ray) ─────────────────
+                # Ray's sub-processes crash on Windows due to TensorFlow DLL
+                # init failures. This loop replicates the Flower FL protocol
+                # entirely in-process: sequential client training, strategy
+                # aggregation, and global evaluation — functionally identical
+                # to fl.simulation.start_simulation().
+                print("Starting in-process Flower simulation (Ray-free)...")
+
+                # Initialise global parameters from the first client
+                init_client = FlowerBankClient(
+                    bank_id=1, epochs=1, batch_size=32,
+                    behavior_profile=_bank_configs.get(1, {}).get("behavior_profile", "honest"),
+                    dp_enabled=_bank_configs.get(1, {}).get("dp_enabled", False),
+                    dp_epsilon=_bank_configs.get(1, {}).get("dp_epsilon", 1.0),
+                )
+                current_parameters = init_client.get_parameters(config={})
+                del init_client
+
+                eval_fn = get_eval_fn()
+
+                for rnd in range(1, rounds + 1):
+                    if cls._stop_requested:
+                        raise KeyboardInterrupt("Stop requested by user.")
+
+                    print(f"\n-- Round {rnd}/{rounds} --")
+
+                    # -- FIT phase: each client trains locally ---------------
+                    fit_results = []   # list of (proxy_stub, FitRes)
+                    fit_failures = []
+
+                    # Let strategy know the current global params
+                    strategy.current_global_parameters = current_parameters
+
+                    for cid in range(DEFAULT_NUM_BANKS):
+                        bank_id = cid + 1
+                        cfg = _bank_configs.get(bank_id, {})
+                        try:
+                            client = FlowerBankClient(
+                                bank_id=bank_id,
+                                epochs=1,
+                                batch_size=32,
+                                behavior_profile=cfg.get("behavior_profile", "honest"),
+                                dp_enabled=cfg.get("dp_enabled", False),
+                                dp_epsilon=cfg.get("dp_epsilon", 1.0),
+                            )
+                            updated_params, num_examples, metrics = client.fit(
+                                current_parameters, {}
+                            )
+                            fit_res = fl.common.FitRes(
+                                status=fl.common.Status(
+                                    code=fl.common.Code.OK, message=""
+                                ),
+                                parameters=fl.common.ndarrays_to_parameters(updated_params),
+                                num_examples=num_examples,
+                                metrics=metrics,
+                            )
+                            # Use a lightweight stub as client proxy
+                            proxy = type("Stub", (), {"cid": str(cid)})()
+                            fit_results.append((proxy, fit_res))
+                            print(f"  Bank {bank_id} fit OK  (acc={metrics.get('accuracy', 0):.4f})")
+                        except Exception as exc:
+                            print(f"  Bank {bank_id} fit FAILED: {exc}")
+                            fit_failures.append(exc)
+
+                    if not fit_results:
+                        print("  No clients succeeded this round, skipping.")
+                        continue
+
+                    # -- AGGREGATE phase ------------------------------------
+                    agg_params_obj, agg_metrics = strategy.aggregate_fit(
+                        rnd, fit_results, fit_failures
+                    )
+                    if agg_params_obj is not None:
+                        current_parameters = fl.common.parameters_to_ndarrays(agg_params_obj)
+
+                    # -- EVALUATE phase: global model evaluation -------------
+                    eval_result = eval_fn(rnd, current_parameters, {})
+                    if eval_result is not None:
+                        g_loss, g_metrics = eval_result
+                        print(f"  Global eval -> loss={g_loss:.4f}, acc={g_metrics.get('accuracy', 0):.4f}, f1={g_metrics.get('f1', 0):.4f}")
 
             # Normal termination
             cls.is_training = False

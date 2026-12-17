@@ -43,12 +43,12 @@ class FraudDetectorService:
         # Define a light grid search to ensure it runs quickly but achieves optimal parameters
         param_grid = {
             'max_depth': [3, 5],
-            'learning_rate': [0.1, 0.2],
-            'n_estimators': [50, 100]
+            'learning_rate': [0.1],
+            'n_estimators': [50]
         }
 
         xgb = XGBClassifier(eval_metric='logloss', random_state=42)
-        grid_search = GridSearchCV(xgb, param_grid, cv=3, scoring='f1', n_jobs=-1)
+        grid_search = GridSearchCV(xgb, param_grid, cv=3, scoring='f1', n_jobs=1)
         grid_search.fit(X_train, y_train)
 
         best_model = grid_search.best_estimator_

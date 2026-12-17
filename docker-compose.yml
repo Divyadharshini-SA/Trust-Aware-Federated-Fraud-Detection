@@ -7,10 +7,12 @@ services:
       dockerfile: Dockerfile
     ports:
       - "8000:8000"
+      - "8080:8080" # Flower gRPC channel
     volumes:
       - backend-data:/app/data
     environment:
       - PYTHONUNBUFFERED=1
+      - FL_NETWORK_MODE=1 # force backend to run fl.server.start_server
     restart: unless-stopped
 
   frontend:
@@ -19,6 +21,61 @@ services:
       dockerfile: Dockerfile
     ports:
       - "3000:3000"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  bank-client-1:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: python clients/start_network_client.py --bank_id 1 --server_address backend:8080
+    volumes:
+      - backend-data:/app/data
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  bank-client-2:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: python clients/start_network_client.py --bank_id 2 --server_address backend:8080
+    volumes:
+      - backend-data:/app/data
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  bank-client-3:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: python clients/start_network_client.py --bank_id 3 --server_address backend:8080
+    volumes:
+      - backend-data:/app/data
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  bank-client-4:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: python clients/start_network_client.py --bank_id 4 --server_address backend:8080
+    volumes:
+      - backend-data:/app/data
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  bank-client-5:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: python clients/start_network_client.py --bank_id 5 --server_address backend:8080
+    volumes:
+      - backend-data:/app/data
     depends_on:
       - backend
     restart: unless-stopped

@@ -12,12 +12,15 @@ import { TrainingMonitor } from './components/TrainingMonitor';
 import { FraudPredictor } from './components/FraudPredictor';
 import { ModelComparison } from './components/ModelComparison';
 import { SettingsPanel } from './components/SettingsPanel';
+import { RobustnessPanel } from './components/RobustnessPanel';
+import { Login } from './components/Login';
 import { 
   Database, ShieldAlert, Percent, Landmark, Award, Cpu, 
   Activity, RefreshCw, AlertTriangle
 } from 'lucide-react';
 
 function App() {
+  const [isAuthenticated, setIsAuthenticated] = useState(!!localStorage.getItem('trust_fl_token'));
   const [activeTab, setActiveTab] = useState('dashboard');
   const [banks, setBanks] = useState([]);
   const [globalAccuracy, setGlobalAccuracy] = useState(0.0);
@@ -70,6 +73,13 @@ function App() {
 
   useEffect(() => {
     fetchBaseData();
+    const handleUnauthorized = () => {
+      setIsAuthenticated(false);
+    };
+    window.addEventListener('auth:unauthorized', handleUnauthorized);
+    return () => {
+      window.removeEventListener('auth:unauthorized', handleUnauthorized);
+    };
   }, []);
 
   // Set up WebSocket connection for real-time training telemetry
@@ -312,6 +322,8 @@ function App() {
             setMethodInput={setMethodInput}
           />
         );
+      case 'robustness':
+        return <RobustnessPanel roundHistory={roundHistory} />;
       case 'prediction':
         return <FraudPredictor banks={banks} />;
       case 'comparison':
@@ -322,6 +334,10 @@ function App() {
         return renderWelcomeScreen();
     }
   };
+
+  if (!isAuthenticated) {
+    return <Login onLoginSuccess={() => setIsAuthenticated(true)} />;
+  }
 
   return (
     <div className="flex h-screen overflow-hidden bg-[#0A1628] text-slate-200 font-sans">

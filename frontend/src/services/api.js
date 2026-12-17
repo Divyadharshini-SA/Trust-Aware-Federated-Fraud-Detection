@@ -1,8 +1,40 @@
 import axios from 'axios';
 
-const API_BASE = 'http://localhost:8000';
+export const API_BASE = import.meta.env.VITE_API_URL || `${window.location.protocol}//${window.location.hostname}:8000`;
+
+// Interceptor to inject bearer token dynamically
+axios.interceptors.request.use(
+  (config) => {
+    const token = localStorage.getItem('trust_fl_token');
+    if (token) {
+      config.headers.Authorization = `Bearer ${token}`;
+    }
+    return config;
+  },
+  (error) => Promise.reject(error)
+);
+
+// Interceptor to handle 401 Unauthorized globally
+axios.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (error.response && error.response.status === 401) {
+      localStorage.removeItem('trust_fl_token');
+      window.dispatchEvent(new Event('auth:unauthorized'));
+    }
+    return Promise.reject(error);
+  }
+);
 
 export const api = {
+  login: async (username, password) => {
+    const res = await axios.post(`${API_BASE}/auth/login`, { username, password });
+    if (res.data && res.data.token) {
+      localStorage.setItem('trust_fl_token', res.data.token);
+    }
+    return res.data;
+  },
+
   uploadDataset: async (file, numBanks = 5) => {
     const formData = new FormData();
     if (file) {
@@ -17,6 +49,16 @@ export const api = {
 
   listBanks: async () => {
     const res = await axios.get(`${API_BASE}/banks/list`);
+    return res.data;
+  },
+
+  configureBanks: async (config) => {
+    const res = await axios.post(`${API_BASE}/banks/configure`, config);
+    return res.data;
+  },
+
+  getBanksTrustHistory: async () => {
+    const res = await axios.get(`${API_BASE}/banks/trust-history`);
     return res.data;
   },
 
@@ -57,5 +99,7 @@ export const api = {
 };
 
 export const getWebSocketUrl = () => {
-  return 'ws://localhost:8000/ws/training';
+  const wsProtocol = API_BASE.startsWith('https') ? 'wss' : 'ws';
+  const url = API_BASE.replace(/^https?:\/\//, '');
+  return `${wsProtocol}://${url}/ws/training`;
 };

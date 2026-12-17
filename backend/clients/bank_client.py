@@ -96,11 +96,15 @@ def evaluate_local_model(model, loader, device="cpu"):
 
 # 4. Flower Client Wrapper
 class FlowerBankClient(fl.client.NumPyClient):
-    def __init__(self, bank_id: int, epochs: int = 1, batch_size: int = 32, lr: float = 0.001):
+    def __init__(self, bank_id: int, epochs: int = 1, batch_size: int = 32, lr: float = 0.001,
+                 behavior_profile: str = "honest", dp_enabled: bool = False, dp_epsilon: float = 1.0):
         self.bank_id = bank_id
         self.epochs = epochs
         self.batch_size = batch_size
         self.lr = lr
+        self.behavior_profile = behavior_profile
+        self.dp_enabled = dp_enabled
+        self.dp_epsilon = dp_epsilon
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         # Load bank data
@@ -111,6 +115,10 @@ class FlowerBankClient(fl.client.NumPyClient):
         df = pd.read_csv(balanced_file)
         X = df.drop(columns=['TransactionID', 'isFraud']).values.astype(np.float32)
         y = df['isFraud'].values.astype(np.float32).reshape(-1, 1)
+
+        # Handle label flipping
+        if self.behavior_profile == "label-flip":
+            y = 1.0 - y
 
         # 80/20 train/validation split
         X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
@@ -135,6 +143,11 @@ class FlowerBankClient(fl.client.NumPyClient):
         self.model.load_state_dict(state_dict, strict=True)
 
     def fit(self, parameters: list, config: dict) -> tuple:
+        import random
+        # Handle intermittent dropout
+        if self.behavior_profile == "intermittent-dropout" and random.random() < 0.5:
+            raise RuntimeError(f"Client {self.bank_id} simulated intermittent network dropout.")
+
         self.set_parameters(parameters)
         
         # Train locally
@@ -142,6 +155,21 @@ class FlowerBankClient(fl.client.NumPyClient):
         
         # Evaluate local validation performance
         loss, acc, prec, rec, f1, auc = evaluate_local_model(self.model, self.val_loader, self.device)
+
+        # Get weights
+        fit_params = self.get_parameters(config={})
+
+        # Inject noise for adversarial profile
+        if self.behavior_profile == "noisy-gradient":
+            fit_params = [p + np.random.normal(0, 0.5, p.shape) for p in fit_params]
+
+        # Inject noise for Differential Privacy (DP)
+        if self.dp_enabled:
+            # L2 Clip parameters (sensitivity control)
+            fit_params = [np.clip(p, -1.0, 1.0) for p in fit_params]
+            # Gaussian noise injection
+            sigma = 0.05 * (1.0 / self.dp_epsilon)
+            fit_params = [p + np.random.normal(0, sigma, p.shape) for p in fit_params]
 
         # Return parameters, dataset length, and metrics to Strategy
         metrics = {
@@ -153,7 +181,7 @@ class FlowerBankClient(fl.client.NumPyClient):
             "auc_roc": float(auc),
             "bank_id": int(self.bank_id)
         }
-        return self.get_parameters(config={}), len(self.train_loader.dataset), metrics
+        return fit_params, len(self.train_loader.dataset), metrics
 
     def evaluate(self, parameters: list, config: dict) -> tuple:
         self.set_parameters(parameters)

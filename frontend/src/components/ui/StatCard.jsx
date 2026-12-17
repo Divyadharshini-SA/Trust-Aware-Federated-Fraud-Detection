@@ -1,5 +1,6 @@
 import React from 'react';
 import { ArrowUpRight, ArrowDownRight } from 'lucide-react';
+import { AnimatedCounter } from './AnimatedCounter';
 
 export const StatCard = ({ title, value, subtitle, icon: Icon, trend }) => {
   // Check if trend starts with '+' or '↑' or indicates growth
@@ -20,7 +21,7 @@ export const StatCard = ({ title, value, subtitle, icon: Icon, trend }) => {
 
       <div className="mt-1">
         <h4 className="text-xl font-mono font-black text-white leading-none">
-          {value}
+          <AnimatedCounter value={value} />
         </h4>
       </div>
 
