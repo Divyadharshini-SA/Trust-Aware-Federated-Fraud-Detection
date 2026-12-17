@@ -46,7 +46,7 @@ Interactive docs: **http://localhost:8000/docs**
 ```powershell
 cd frontend
 npm install
-npm run dev
+npm start
 ```
 
 Dashboard available at: **http://localhost:5173**
